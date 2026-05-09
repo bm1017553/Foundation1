@@ -1,6 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
 using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -9,6 +13,10 @@ namespace NasaWeatherConsole
     public class WeatherRecord
     {
         public string Sol { get; set; } = "N/A";
+
+        // NASA first/last UTC dates
+        public DateTime FirstUTC { get; set; }
+
         public double AvgTemp { get; set; }
         public double AvgWind { get; set; }
         public double Pressure { get; set; }
@@ -19,8 +27,16 @@ namespace NasaWeatherConsole
         private const string ApiUrl =
             "https://api.nasa.gov/insight_weather/?api_key=DEMO_KEY&feedtype=json&ver=1.0";
 
+        private static readonly string InteractionLogFile =
+            Path.Combine(Environment.CurrentDirectory, "interaction_log.txt");
+
+        private static readonly string ErrorLogFile =
+            Path.Combine(Environment.CurrentDirectory, "error_log.txt");
+
         static async Task Main(string[] args)
         {
+            LogInteraction("Application started.");
+
             Console.Title = "NASA Mars Weather Viewer";
 
             List<WeatherRecord> weatherTable = await LoadWeatherData();
@@ -28,18 +44,34 @@ namespace NasaWeatherConsole
             if (weatherTable.Count == 0)
             {
                 Console.WriteLine("\nNo weather data available.");
+                LogError("No weather records loaded.");
                 return;
             }
 
-            // Show existing NASA data first
+            // Display original table
             DisplayTable(weatherTable);
 
-            // Ask user if they want to add a custom row
+            // Ask user about filtering
+            weatherTable = FilterMenu(weatherTable);
+
+            // Show filtered results
+            Console.Clear();
+            Console.WriteLine("FILTERED RESULTS:\n");
+            DisplayTable(weatherTable);
+
+            // Ask user if they want to add custom row
             AddCustomRow(weatherTable);
 
-            // Redisplay updated table
+            // Final display
             Console.Clear();
+            Console.WriteLine("FINAL WEATHER TABLE:\n");
             DisplayTable(weatherTable);
+
+            Console.WriteLine("\nLogs saved locally:");
+            Console.WriteLine($"- {InteractionLogFile}");
+            Console.WriteLine($"- {ErrorLogFile}");
+
+            LogInteraction("Application closed.");
 
             Console.WriteLine("\nPress any key to exit...");
             Console.ReadKey();
@@ -53,32 +85,35 @@ namespace NasaWeatherConsole
 
             try
             {
-                Console.WriteLine("Connecting to NASA API...\n");
+                LogInteraction("Connecting to NASA API.");
 
                 HttpResponseMessage response = await client.GetAsync(ApiUrl);
 
-                // Handle HTTP errors
                 if (!response.IsSuccessStatusCode)
                 {
-                    Console.WriteLine($"HTTP ERROR: {(int)response.StatusCode} - {response.ReasonPhrase}");
+                    string msg = $"HTTP ERROR: {(int)response.StatusCode} - {response.ReasonPhrase}";
+                    Console.WriteLine(msg);
+                    LogError(msg);
                     return records;
                 }
 
                 string json = await response.Content.ReadAsStringAsync();
 
-                // Handle empty response
                 if (string.IsNullOrWhiteSpace(json))
                 {
-                    Console.WriteLine("ERROR: API returned empty response.");
+                    string msg = "API returned empty response.";
+                    Console.WriteLine(msg);
+                    LogError(msg);
                     return records;
                 }
 
                 using JsonDocument doc = JsonDocument.Parse(json);
 
-                // Validate JSON structure
                 if (!doc.RootElement.TryGetProperty("sol_keys", out JsonElement solKeys))
                 {
-                    Console.WriteLine("ERROR: Missing 'sol_keys' in API response.");
+                    string msg = "Missing 'sol_keys' in API response.";
+                    Console.WriteLine(msg);
+                    LogError(msg);
                     return records;
                 }
 
@@ -86,16 +121,9 @@ namespace NasaWeatherConsole
                 {
                     string solName = sol.GetString() ?? "Unknown";
 
-                    // Skip invalid sol names
-                    if (string.IsNullOrWhiteSpace(solName))
-                    {
-                        Console.WriteLine("WARNING: Empty sol value detected.");
-                        continue;
-                    }
-
                     if (!doc.RootElement.TryGetProperty(solName, out JsonElement solData))
                     {
-                        Console.WriteLine($"WARNING: Missing weather data for sol {solName}");
+                        LogError($"Missing weather data for sol {solName}");
                         continue;
                     }
 
@@ -104,73 +132,160 @@ namespace NasaWeatherConsole
                         Sol = solName,
                         AvgTemp = GetNestedDouble(solData, "AT", "av"),
                         AvgWind = GetNestedDouble(solData, "HWS", "av"),
-                        Pressure = GetNestedDouble(solData, "PRE", "av")
+                        Pressure = GetNestedDouble(solData, "PRE", "av"),
+                        FirstUTC = GetDate(solData, "First_UTC")
                     };
 
                     records.Add(record);
                 }
-            }
-            catch (HttpRequestException ex)
-            {
-                Console.WriteLine($"NETWORK ERROR: {ex.Message}");
-            }
-            catch (JsonException ex)
-            {
-                Console.WriteLine($"JSON PARSE ERROR: {ex.Message}");
-            }
-            catch (TaskCanceledException)
-            {
-                Console.WriteLine("ERROR: Request timed out.");
+
+                LogInteraction($"Loaded {records.Count} weather records.");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"UNEXPECTED ERROR: {ex.Message}");
+                Console.WriteLine($"ERROR: {ex.Message}");
+                LogError(ex.ToString());
             }
 
             return records;
         }
 
-        // Safely gets nested numeric JSON values
         static double GetNestedDouble(JsonElement parent, string property1, string property2)
         {
             try
             {
                 if (!parent.TryGetProperty(property1, out JsonElement child))
                 {
-                    Console.WriteLine($"WARNING: Missing field '{property1}'");
+                    LogError($"Missing field '{property1}'");
                     return 0;
                 }
 
                 if (!child.TryGetProperty(property2, out JsonElement value))
                 {
-                    Console.WriteLine($"WARNING: Missing field '{property1}.{property2}'");
+                    LogError($"Missing field '{property1}.{property2}'");
                     return 0;
                 }
 
                 if (value.ValueKind == JsonValueKind.Null)
                 {
-                    Console.WriteLine($"WARNING: Null value found in '{property1}.{property2}'");
+                    LogError($"Null value in '{property1}.{property2}'");
                     return 0;
                 }
 
                 return value.GetDouble();
             }
-            catch
+            catch (Exception ex)
             {
-                Console.WriteLine($"WARNING: Invalid numeric value in '{property1}.{property2}'");
+                LogError($"Invalid numeric value in '{property1}.{property2}': {ex.Message}");
                 return 0;
             }
+        }
+
+        static DateTime GetDate(JsonElement parent, string propertyName)
+        {
+            try
+            {
+                if (parent.TryGetProperty(propertyName, out JsonElement value))
+                {
+                    return DateTime.Parse(value.GetString() ?? "");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError($"Date parsing error: {ex.Message}");
+            }
+
+            return DateTime.MinValue;
+        }
+
+        static List<WeatherRecord> FilterMenu(List<WeatherRecord> records)
+        {
+            Console.WriteLine("\nWould you like to filter the weather table?");
+            Console.WriteLine("1 - Date Range");
+            Console.WriteLine("2 - Temperature");
+            Console.WriteLine("3 - Wind Speed");
+            Console.WriteLine("4 - No Filter");
+
+            Console.Write("\nSelect option: ");
+
+            string? option = Console.ReadLine();
+
+            LogInteraction($"User selected filter option: {option}");
+
+            switch (option)
+            {
+                case "1":
+                    return FilterByDate(records);
+
+                case "2":
+                    return FilterByTemperature(records);
+
+                case "3":
+                    return FilterByWind(records);
+
+                default:
+                    LogInteraction("No filter applied.");
+                    return records;
+            }
+        }
+
+        static List<WeatherRecord> FilterByDate(List<WeatherRecord> records)
+        {
+            Console.Write("\nEnter start date (yyyy-MM-dd): ");
+            string? startInput = Console.ReadLine();
+
+            Console.Write("Enter end date (yyyy-MM-dd): ");
+            string? endInput = Console.ReadLine();
+
+            if (!DateTime.TryParse(startInput, out DateTime startDate) ||
+                !DateTime.TryParse(endInput, out DateTime endDate))
+            {
+                Console.WriteLine("Invalid date input.");
+                LogError("Invalid date filter input.");
+                return records;
+            }
+
+            LogInteraction($"Date filter applied: {startDate:d} to {endDate:d}");
+
+            return records
+                .Where(r => r.FirstUTC >= startDate && r.FirstUTC <= endDate)
+                .ToList();
+        }
+
+        static List<WeatherRecord> FilterByTemperature(List<WeatherRecord> records)
+        {
+            double min = GetValidDouble("Minimum Temperature");
+            double max = GetValidDouble("Maximum Temperature");
+
+            LogInteraction($"Temperature filter applied: {min} to {max}");
+
+            return records
+                .Where(r => r.AvgTemp >= min && r.AvgTemp <= max)
+                .ToList();
+        }
+
+        static List<WeatherRecord> FilterByWind(List<WeatherRecord> records)
+        {
+            double min = GetValidDouble("Minimum Wind Speed");
+            double max = GetValidDouble("Maximum Wind Speed");
+
+            LogInteraction($"Wind filter applied: {min} to {max}");
+
+            return records
+                .Where(r => r.AvgWind >= min && r.AvgWind <= max)
+                .ToList();
         }
 
         static void AddCustomRow(List<WeatherRecord> records)
         {
             Console.WriteLine("\nWould you like to add a custom weather row? (Y/N)");
+
             string? response = Console.ReadLine();
 
-            if (response == null || response.Trim().ToUpper() != "Y")
-                return;
+            LogInteraction($"Add custom row response: {response}");
 
-            Console.WriteLine("\nEnter custom weather data:");
+            if (response?.Trim().ToUpper() != "Y")
+                return;
 
             string sol = GetRequiredString("Sol Number");
 
@@ -178,17 +293,16 @@ namespace NasaWeatherConsole
             double wind = GetValidDouble("Average Wind Speed");
             double pressure = GetValidDouble("Pressure");
 
-            WeatherRecord customRecord = new()
+            records.Add(new WeatherRecord
             {
                 Sol = sol,
                 AvgTemp = temp,
                 AvgWind = wind,
-                Pressure = pressure
-            };
+                Pressure = pressure,
+                FirstUTC = DateTime.Now
+            });
 
-            records.Add(customRecord);
-
-            Console.WriteLine("\nCustom row added successfully.");
+            LogInteraction("Custom weather row added.");
         }
 
         static string GetRequiredString(string fieldName)
@@ -196,12 +310,15 @@ namespace NasaWeatherConsole
             while (true)
             {
                 Console.Write($"{fieldName}: ");
+
                 string? input = Console.ReadLine();
 
                 if (!string.IsNullOrWhiteSpace(input))
                     return input.Trim();
 
-                Console.WriteLine($"ERROR: {fieldName} cannot be empty.");
+                string msg = $"{fieldName} cannot be empty.";
+                Console.WriteLine(msg);
+                LogError(msg);
             }
         }
 
@@ -210,36 +327,65 @@ namespace NasaWeatherConsole
             while (true)
             {
                 Console.Write($"{fieldName}: ");
+
                 string? input = Console.ReadLine();
 
                 if (double.TryParse(input, out double value))
                     return value;
 
-                Console.WriteLine($"ERROR: Invalid number for {fieldName}.");
+                string msg = $"Invalid number entered for {fieldName}.";
+                Console.WriteLine(msg);
+                LogError(msg);
             }
         }
 
         static void DisplayTable(List<WeatherRecord> records)
         {
-            Console.WriteLine("================================================================================");
-            Console.WriteLine("                         NASA MARS WEATHER REPORT");
-            Console.WriteLine("================================================================================");
+            Console.WriteLine("==================================================================================================");
+            Console.WriteLine("                               NASA MARS WEATHER REPORT");
+            Console.WriteLine("==================================================================================================");
 
             Console.WriteLine(
-                $"| {"SOL",-10} | {"AVG TEMP (°C)",-18} | {"WIND (m/s)",-15} | {"PRESSURE",-15} |");
+                $"| {"SOL",-8} | {"DATE",-12} | {"AVG TEMP",-15} | {"WIND",-12} | {"PRESSURE",-12} |");
 
-            Console.WriteLine(new string('-', 82));
+            Console.WriteLine(new string('-', 98));
 
             foreach (var record in records)
             {
                 Console.WriteLine(
-                    $"| {record.Sol,-10} " +
-                    $"| {record.AvgTemp,-18:F2} " +
-                    $"| {record.AvgWind,-15:F2} " +
-                    $"| {record.Pressure,-15:F2} |");
+                    $"| {record.Sol,-8} " +
+                    $"| {record.FirstUTC:yyyy-MM-dd,-12} " +
+                    $"| {record.AvgTemp,-15:F2} " +
+                    $"| {record.AvgWind,-12:F2} " +
+                    $"| {record.Pressure,-12:F2} |");
             }
 
-            Console.WriteLine("================================================================================");
+            Console.WriteLine("==================================================================================================");
+        }
+
+        static void LogInteraction(string message)
+        {
+            WriteLog(InteractionLogFile, "INFO", message);
+        }
+
+        static void LogError(string message)
+        {
+            WriteLog(ErrorLogFile, "ERROR", message);
+        }
+
+        static void WriteLog(string filePath, string type, string message)
+        {
+            try
+            {
+                string log =
+                    $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] [{type}] {message}{Environment.NewLine}";
+
+                File.AppendAllText(filePath, log, Encoding.UTF8);
+            }
+            catch
+            {
+                // Prevent logging failures from crashing app
+            }
         }
     }
 }
